@@ -1,7 +1,11 @@
-from abc import ABC, abstractmethod
+import json
 import os
-from dsrag.utils.imports import cohere, voyageai
+import urllib.request
+from abc import ABC, abstractmethod
+
 from scipy.stats import beta
+
+from dsrag.utils.imports import cohere, voyageai
 
 
 class Reranker(ABC):
@@ -127,4 +131,109 @@ class NoReranker(Reranker):
         base_dict.update({
             'ignore_absolute_relevance': self.ignore_absolute_relevance,
         })
+        return base_dict
+
+
+class OpenAIReranker(Reranker):
+    """Reranker that calls an OpenAI-compatible ``/v1/rerank`` endpoint.
+
+    Uses the same environment-variable convention as
+    :class:`OpenAIChatAPI <dsrag.llm.OpenAIChatAPI>`: ``base_url``
+    defaults to ``DSRAG_OPENAI_BASE_URL``, ``api_key`` to
+    ``OPENAI_API_KEY``.  When both are set the reranker routes through
+    the configured proxy — no external service key is needed.
+
+    The default model is ``bge-reranker-v2-m3``.
+    """
+
+    def __init__(
+        self,
+        model: str = "bge-reranker-v2-m3",
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        self.model = model
+        self.base_url = (
+            base_url
+            or os.environ.get("DSRAG_OPENAI_BASE_URL", "")
+        )
+        self.api_key = (
+            api_key or os.environ.get("OPENAI_API_KEY", "")
+        )
+
+    def rerank_search_results(
+        self, query: str, search_results: list
+    ) -> list:
+        """Re-rank *search_results* via the OpenAI-compatible rerank API.
+
+        Extracts ``chunk_header`` and ``chunk_text`` from each result's
+        metadata as the document text passed to the reranker.  Results
+        are reordered by descending ``relevance_score`` and each entry
+        receives a ``similarity`` score mapped through :meth:`transform`.
+
+        Args:
+            query: The search query string.
+            search_results: Raw results from the vector store.  Each
+                dict must have ``metadata.chunk_header`` and
+                ``metadata.chunk_text``.
+
+        Returns:
+            The same list reordered and annotated with ``similarity``.
+        """
+        if not search_results:
+            return search_results
+
+        documents = [
+            f"{r['metadata']['chunk_header']}\n\n{r['metadata']['chunk_text']}"
+            for r in search_results
+        ]
+
+        body = json.dumps(
+            {
+                "model": self.model,
+                "query": query,
+                "documents": documents,
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"{self.base_url}/rerank",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read())
+
+        results: list[dict] = data.get("results") or []
+        ranked = sorted(
+            results,
+            key=lambda r: r.get("relevance_score", 0),
+            reverse=True,
+        )
+        reranked = [search_results[item["index"]] for item in ranked]
+        for i, item in enumerate(ranked):
+            reranked[i]["similarity"] = self.transform(
+                item.get("relevance_score", 0)
+            )
+        return reranked
+
+    @staticmethod
+    def transform(x: float) -> float:
+        """Map a raw relevance score to [0, 1] via a beta CDF.
+
+        The distribution parameters are tuned for bge-reranker-v2-m3
+        scores, which tend to concentrate near 0.  ``Beta(0.5, 1.8)``
+        spreads them enough for RSE to produce meaningful segments
+        without inflating noise.
+        """
+        a, b = 0.5, 1.8
+        return float(beta.cdf(x, a, b))
+
+    def to_dict(self) -> dict:
+        """Serialise config for :meth:`Reranker.from_dict` round-trip."""
+        base_dict = super().to_dict()
+        base_dict["model"] = self.model
         return base_dict
