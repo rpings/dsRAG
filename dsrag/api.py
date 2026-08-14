@@ -6,13 +6,84 @@ bodies can override per-call parameters where noted.
 """
 
 import asyncio
+import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("dsrag.api")
+
+
+class _JSONFormatter(logging.Formatter):
+    """One JSON object per log line with a UTC ISO8601 ``ts`` field.
+
+    Context is carried as key-value pairs via ``extra=`` and serialized
+    into the same object, so log aggregators can query fields directly.
+    """
+
+    def _payload(self, record: logging.LogRecord) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            # int() truncates: msecs 999.6 must render as 999, never the
+            # rounded-up "1000" which is not a valid ISO8601 millisecond.
+            "ts": time.strftime(
+                "%Y-%m-%dT%H:%M:%S.", time.gmtime(record.created)
+            )
+            + f"{int(record.msecs):03d}Z",
+            "level": record.levelname.lower(),
+            "logger": record.name,
+            "event": record.getMessage(),
+        }
+        for key, value in record.__dict__.items():
+            if key.startswith("log_"):
+                payload[key[4:]] = value
+        if record.exc_info:
+            payload["exc"] = self.formatException(record.exc_info)
+        return payload
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload = self._payload(record)
+        # uvicorn.access (>= 0.50) logs with args
+        # (client_addr, method, full_path, http_version, status_code) —
+        # surface them as structured fields instead of one string. Other
+        # arg shapes fall back to the plain message rather than
+        # mis-attributing fields.
+        if (
+            record.name == "uvicorn.access"
+            and record.args is not None
+            and len(record.args) == 5
+        ):
+            client, method, path, version, status = record.args
+            payload["event"] = "http_request"
+            payload["client"] = client
+            payload["method"] = method
+            payload["path"] = path
+            payload["http_version"] = version
+            payload["status"] = status
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def _configure_logging() -> None:
+    """Route all ``dsrag.*`` logs to stderr as JSON.
+
+    Configures the package logger, so dsrag.api, dsrag.ingestion and
+    dsrag.dsparse share one handler — no plain-text lines leak through
+    logging.lastResort. Uvicorn loggers are configured by __main__'s
+    log_config with the same formatter.
+    """
+    package_logger = logging.getLogger("dsrag")
+    if package_logger.handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(_JSONFormatter())
+    package_logger.addHandler(handler)
+    package_logger.setLevel(logging.INFO)
+    package_logger.propagate = False
+
+
+_configure_logging()
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -38,6 +109,20 @@ _KB_TITLE: str = _ENV("DSRAG_KB_TITLE", "")
 _KB_DESCRIPTION: str = _ENV("DSRAG_KB_DESCRIPTION", "")
 _DATA_DIR: str = _ENV("DSRAG_DATA_DIR", os.path.expanduser("~/dsRAG"))
 _KB_LANGUAGE: str = _ENV("DSRAG_KB_LANGUAGE", "en")
+
+# LLM call concurrency — index-time LLM work (semantic sectioning windows,
+# section summaries) runs through bounded thread pools. Default tuned for
+# the 4C8G sandbox; override via env. Invalid or non-positive values fall
+# back to the default instead of crashing at import or inside the pools.
+def _env_int(name: str, default: int) -> int:
+    try:
+        value = int(_ENV(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+_LLM_MAX_CONCURRENCY: int = _env_int("DSRAG_LLM_MAX_CONCURRENCY", 8)
 
 # Embedding
 _EMBEDDING_MODEL: str = _ENV(
@@ -128,6 +213,43 @@ def _build_kb() -> KnowledgeBase:
     )
 
 
+# Process-wide cached KB. Building a KnowledgeBase re-parses the full chunk
+# and vector pickles (corpus-sized) and rewrites the metadata file on every
+# call — the index thread installs its instance once add_document finishes;
+# queries and document lookups reuse it instead of rebuilding per request.
+_kb_cache: KnowledgeBase | None = None
+_kb_lock = threading.Lock()
+
+
+def _get_kb() -> KnowledgeBase:
+    """Return the cached KB, building it lazily on first use."""
+    global _kb_cache
+    if _kb_cache is None:
+        with _kb_lock:
+            if _kb_cache is None:
+                t0 = time.perf_counter()
+                _kb_cache = _build_kb()
+                logger.info(
+                    "kb_built",
+                    extra={
+                        "log_duration_ms": round(
+                            (time.perf_counter() - t0) * 1000
+                        ),
+                        "log_llm_max_concurrency": _LLM_MAX_CONCURRENCY,
+                    },
+                )
+    return _kb_cache
+
+
+# Serializes access to the shared KB instance — BasicChunkDB and
+# BasicVectorDB are in-memory structures that are not thread-safe, and the
+# cached KB is shared by the index thread, query threads, and the document
+# routes. Indexing holds it for the whole add_document; queries hold it for
+# retrieval; the polling endpoint short-circuits on the in-memory status so
+# it never contends during indexing.
+_kb_rw_lock = threading.Lock()
+
+
 def _build_reranker() -> Reranker:
     """Build a ``Reranker`` from the current environment."""
     kind = _RERANKER.lower()
@@ -144,7 +266,7 @@ def _build_reranker() -> Reranker:
 
 def _list_doc_ids() -> list[str]:
     """Return known document IDs from the KB."""
-    kb = _build_kb()
+    kb = _get_kb()
     return list(kb.chunk_db.get_all_doc_ids())
 
 
@@ -187,7 +309,7 @@ def health() -> dict[str, str]:
 @app.get("/info")
 def info() -> dict[str, Any]:
     """KB metadata."""
-    kb = _build_kb()
+    kb = _get_kb()
     return {
         "kb_id": kb.kb_id,
         "language": _KB_LANGUAGE,
@@ -217,6 +339,14 @@ def create_document(req: IndexRequest) -> dict[str, Any]:
         )
 
     _set_status(req.doc_id, "processing")
+    logger.info(
+        "index_accepted",
+        extra={
+            "log_doc_id": req.doc_id,
+            "log_chunk_size": req.chunk_size,
+            "log_text_chars": len(req.text),
+        },
+    )
     threading.Thread(
         target=_run_index,
         args=(req,),
@@ -228,8 +358,12 @@ def create_document(req: IndexRequest) -> dict[str, Any]:
 
 def _run_index(req: IndexRequest) -> None:
     """Run :meth:`KnowledgeBase.add_document` and record status."""
+    t0 = time.perf_counter()
     try:
-        kb = _build_kb()
+        # The cached instance is the single KB in this process — reusing it
+        # keeps one in-memory state (a second instance would diverge from
+        # the pickle files the first one writes).
+        kb = _get_kb()
         kwargs: dict[str, Any] = {
             "doc_id": req.doc_id,
             "file_path": req.file_path,
@@ -240,17 +374,43 @@ def _run_index(req: IndexRequest) -> None:
         chunk_size = req.chunk_size if req.chunk_size is not None else _CHUNK_SIZE
         if chunk_size is not None:
             kwargs["chunk_size"] = chunk_size
-        kb.add_document(**kwargs)
+        kwargs["semantic_sectioning_config"] = {
+            "llm_max_concurrent_requests": _LLM_MAX_CONCURRENCY,
+        }
+        kwargs["auto_context_config"] = {
+            "llm_max_concurrent_requests": _LLM_MAX_CONCURRENCY,
+        }
+        with _kb_rw_lock:
+            if req.doc_id in kb.chunk_db.get_all_doc_ids():
+                # A previous attempt may have stored chunks but not
+                # vectors; rebuild from scratch so a retried doc_id never
+                # reports completed with a half-indexed corpus.
+                kb.delete_document(req.doc_id)
+            kb.add_document(**kwargs)
         _set_status(req.doc_id, "completed")
+        logger.info(
+            "index_completed",
+            extra={
+                "log_doc_id": req.doc_id,
+                "log_duration_ms": round((time.perf_counter() - t0) * 1000),
+            },
+        )
     except Exception:
         _set_status(req.doc_id, "failed")
-        logger.exception("Index failed for %s", req.doc_id)
+        logger.exception(
+            "index_failed",
+            extra={
+                "log_doc_id": req.doc_id,
+                "log_duration_ms": round((time.perf_counter() - t0) * 1000),
+            },
+        )
 
 
 @app.get("/documents")
 def list_documents() -> dict[str, Any]:
     """List all indexed documents."""
-    doc_ids = _list_doc_ids()
+    with _kb_rw_lock:
+        doc_ids = _list_doc_ids()
     documents: list[dict[str, Any]] = []
     for did in sorted(doc_ids):
         with _lock:
@@ -263,23 +423,33 @@ def list_documents() -> dict[str, Any]:
 
 @app.get("/documents/{doc_id}")
 def get_document(doc_id: str) -> dict[str, Any]:
-    """Get one document's indexing status."""
-    doc_ids = _list_doc_ids()
+    """Get one document's indexing status.
+
+    The in-memory status is consulted first — the normal poll path never
+    touches the KB, so it stays safe (and lock-free) while an index is
+    mutating it. The KB lookup only serves documents indexed by a previous
+    process, which have no in-memory entry.
+    """
+    with _lock:
+        st = _doc_status.get(doc_id)
+    if st is not None:
+        return {"doc_id": doc_id, "status": st}
+    with _kb_rw_lock:
+        doc_ids = _list_doc_ids()
     if doc_id not in doc_ids:
         raise HTTPException(status_code=404, detail="Document not found")
-    with _lock:
-        st = _doc_status.get(doc_id, "completed")
-    return {"doc_id": doc_id, "status": st}
+    return {"doc_id": doc_id, "status": "completed"}
 
 
 @app.delete("/documents/{doc_id}")
 def delete_document(doc_id: str) -> dict[str, bool]:
     """Delete a document from the KB."""
-    kb = _build_kb()
-    doc_ids = _list_doc_ids()
-    if doc_id not in doc_ids:
-        raise HTTPException(status_code=404, detail="Document not found")
-    kb.delete_document(doc_id)
+    kb = _get_kb()
+    with _kb_rw_lock:
+        doc_ids = _list_doc_ids()
+        if doc_id not in doc_ids:
+            raise HTTPException(status_code=404, detail="Document not found")
+        kb.delete_document(doc_id)
     with _lock:
         _doc_status.pop(doc_id, None)
     return {"deleted": True}
@@ -306,8 +476,12 @@ async def query(req: QueryRequest) -> dict[str, Any]:
 
 def _do_query(req: QueryRequest) -> dict[str, Any]:
     """Run retrieval and answer generation in a background thread."""
-    kb = _build_kb()
-    results = kb.query([req.query], rse_params=req.rse_params)
+    t0 = time.perf_counter()
+    kb = _get_kb()
+    # Retrieval reads the in-memory DBs — hold the same lock the index
+    # thread holds while mutating them.
+    with _kb_rw_lock:
+        results = kb.query([req.query], rse_params=req.rse_params)
     segments: list[dict[str, Any]] = (
         results[0]
         if (results and isinstance(results[0], list))
@@ -327,6 +501,14 @@ def _do_query(req: QueryRequest) -> dict[str, Any]:
         )
 
     answer = _generate_answer(req, chunks)
+    logger.info(
+        "query_completed",
+        extra={
+            "log_top_k": req.top_k,
+            "log_chunks": len(chunks),
+            "log_duration_ms": round((time.perf_counter() - t0) * 1000),
+        },
+    )
     return {"chunks": chunks, "answer": answer}
 
 
@@ -335,7 +517,12 @@ def _generate_answer(
 ) -> str:
     """Generate an answer via the LLM, with or without context chunks."""
     model = req.answer_model or _ANSWER_MODEL
-    max_tokens = req.answer_max_tokens or _ANSWER_MAX_TOKENS
+    # None means "default"; an explicit 0 must stay 0 (a client asking for
+    # zero tokens must not silently receive the default).
+    if req.answer_max_tokens is not None:
+        max_tokens = req.answer_max_tokens
+    else:
+        max_tokens = _ANSWER_MAX_TOKENS
 
     if chunks:
         context = "\n\n".join(
