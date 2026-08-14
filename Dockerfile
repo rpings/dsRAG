@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY . .
-RUN pip install --no-cache-dir . fastapi>=0.100 uvicorn>=0.30 google-generativeai
+RUN pip install --no-cache-dir . fastapi>=0.100 uvicorn>=0.50 google-generativeai
 
 EXPOSE 8000
 
