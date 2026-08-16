@@ -133,7 +133,10 @@ if _ENV("DSRAG_EMBEDDING_DIMENSIONS"):
     _EMBEDDING_DIMENSIONS = int(_ENV("DSRAG_EMBEDDING_DIMENSIONS", ""))
 
 # AutoContext (index-time LLM)
-_AUTO_CONTEXT_MODEL: str = _ENV("DSRAG_AUTO_CONTEXT_MODEL", "gpt-4o-mini")
+# No code-level model defaults: operation models come from the environment
+# (the compose config layer renders them per session). Fail loudly on a
+# missing value instead of silently scoring with an unintended model.
+_AUTO_CONTEXT_MODEL: str = _ENV("DSRAG_AUTO_CONTEXT_MODEL", "")
 _AUTO_CONTEXT_TEMPERATURE: float = float(
     _ENV("DSRAG_AUTO_CONTEXT_TEMPERATURE", "0.2")
 )
@@ -142,11 +145,20 @@ _AUTO_CONTEXT_MAX_TOKENS: int = int(
 )
 
 # Answer generation
-_ANSWER_MODEL: str = _ENV("DSRAG_ANSWER_MODEL", "gpt-4o-mini")
+_ANSWER_MODEL: str = _ENV("DSRAG_ANSWER_MODEL", "")
 _ANSWER_MAX_TOKENS: int = int(_ENV("DSRAG_ANSWER_MAX_TOKENS", "2000"))
 _ANSWER_TEMPERATURE: float = float(
     _ENV("DSRAG_ANSWER_TEMPERATURE", "0.0")
 )
+
+if not _ANSWER_MODEL:
+    raise ValueError(
+        "DSRAG_ANSWER_MODEL not set: provide it via the environment"
+    )
+if not _AUTO_CONTEXT_MODEL:
+    raise ValueError(
+        "DSRAG_AUTO_CONTEXT_MODEL not set: provide it via the environment"
+    )
 
 # Reranker  (openai | cohere | voyage | none)
 _RERANKER: str = _ENV("DSRAG_RERANKER", "openai")
@@ -376,6 +388,7 @@ def _run_index(req: IndexRequest) -> None:
             kwargs["chunk_size"] = chunk_size
         kwargs["semantic_sectioning_config"] = {
             "llm_max_concurrent_requests": _LLM_MAX_CONCURRENCY,
+            "model": _ANSWER_MODEL,
         }
         kwargs["auto_context_config"] = {
             "llm_max_concurrent_requests": _LLM_MAX_CONCURRENCY,
