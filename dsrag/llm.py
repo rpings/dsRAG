@@ -38,13 +38,15 @@ class OpenAIChatAPI(LLM):
         self.temperature = temperature
         self.max_tokens = max_tokens
 
-    def make_llm_call(self, chat_messages: list[dict]) -> str:
+    def _client(self):
         base_url = os.environ.get("DSRAG_OPENAI_BASE_URL", None)
         if base_url is not None:
-            client = openai.OpenAI(api_key=os.environ["OPENAI_API_KEY"], base_url=base_url)
+            return openai.OpenAI(api_key=os.environ["OPENAI_API_KEY"], base_url=base_url)
         else:
-            client = openai.OpenAI(api_key=os.environ["OPENAI_API_KEY"])
-        response = client.chat.completions.create(
+            return openai.OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+
+    def make_llm_call(self, chat_messages: list[dict]) -> str:
+        response = self._client().chat.completions.create(
             model=self.model,
             messages=chat_messages,
             max_tokens=self.max_tokens,
@@ -52,6 +54,21 @@ class OpenAIChatAPI(LLM):
         )
         llm_output = response.choices[0].message.content.strip()
         return llm_output
+
+    def make_llm_call_stream(self, chat_messages: list[dict]):
+        stream = self._client().chat.completions.create(
+            model=self.model,
+            messages=chat_messages,
+            max_tokens=self.max_tokens,
+            temperature=self.temperature,
+            stream=True,
+        )
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            content = chunk.choices[0].delta.content
+            if content:
+                yield content
     
     def to_dict(self):
         base_dict = super().to_dict()
