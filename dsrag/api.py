@@ -86,6 +86,7 @@ def _configure_logging() -> None:
 _configure_logging()
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from dsrag.embedding import OpenAIEmbedding
@@ -487,9 +488,33 @@ async def query(req: QueryRequest) -> dict[str, Any]:
     return result
 
 
+@app.post("/query/stream")
+def stream_query(req: QueryRequest) -> StreamingResponse:
+    """Stream chunks and answer tokens as NDJSON."""
+    return StreamingResponse(
+        _stream_query(req), media_type="application/x-ndjson"
+    )
+
+
 def _do_query(req: QueryRequest) -> dict[str, Any]:
     """Run retrieval and answer generation in a background thread."""
     t0 = time.perf_counter()
+    chunks = _retrieve(req)
+
+    answer = _generate_answer(req, chunks)
+    logger.info(
+        "query_completed",
+        extra={
+            "log_top_k": req.top_k,
+            "log_chunks": len(chunks),
+            "log_duration_ms": round((time.perf_counter() - t0) * 1000),
+        },
+    )
+    return {"chunks": chunks, "answer": answer}
+
+
+def _retrieve(req: QueryRequest) -> list[dict[str, Any]]:
+    """Retrieve and shape the top-k chunks for a query."""
     kb = _get_kb()
     # Retrieval reads the in-memory DBs — hold the same lock the index
     # thread holds while mutating them.
@@ -512,23 +537,28 @@ def _do_query(req: QueryRequest) -> dict[str, Any]:
                 "score": seg.get("score"),
             }
         )
-
-    answer = _generate_answer(req, chunks)
-    logger.info(
-        "query_completed",
-        extra={
-            "log_top_k": req.top_k,
-            "log_chunks": len(chunks),
-            "log_duration_ms": round((time.perf_counter() - t0) * 1000),
-        },
-    )
-    return {"chunks": chunks, "answer": answer}
+    return chunks
 
 
 def _generate_answer(
     req: QueryRequest, chunks: list[dict[str, Any]]
 ) -> str:
     """Generate an answer via the LLM, with or without context chunks."""
+    model, max_tokens, messages = _build_messages(req, chunks)
+    llm = OpenAIChatAPI(
+        model=model, max_tokens=max_tokens, temperature=_ANSWER_TEMPERATURE
+    )
+    return llm.make_llm_call(messages)
+
+
+def _build_messages(
+    req: QueryRequest, chunks: list[dict[str, Any]]
+) -> tuple[str, int, list[dict[str, Any]]]:
+    """Resolve the answer config and build the chat messages for it.
+
+    Returns ``(model, max_tokens, messages)`` — both callers need the
+    resolved values to construct their ``OpenAIChatAPI``.
+    """
     model = req.answer_model or _ANSWER_MODEL
     # None means "default"; an explicit 0 must stay 0 (a client asking for
     # zero tokens must not silently receive the default).
@@ -547,12 +577,65 @@ def _generate_answer(
         system = req.system_prompt or _NO_CONTEXT_SYSTEM_PROMPT
         user = req.query
 
-    llm = OpenAIChatAPI(
-        model=model, max_tokens=max_tokens, temperature=_ANSWER_TEMPERATURE
-    )
-    return llm.make_llm_call(
+    return (
+        model,
+        max_tokens,
         [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
-        ]
+        ],
     )
+
+
+def _generate_answer_stream(
+    req: QueryRequest, chunks: list[dict[str, Any]]
+):
+    """Stream the answer fragments, with or without context chunks."""
+    model, max_tokens, messages = _build_messages(req, chunks)
+    llm = OpenAIChatAPI(
+        model=model, max_tokens=max_tokens, temperature=_ANSWER_TEMPERATURE
+    )
+    return llm.make_llm_call_stream(messages)
+
+
+def _stream_query(req: QueryRequest):
+    """Yield the query response as NDJSON lines.
+
+    The first line carries the retrieved chunks; each following line
+    carries one answer token fragment. On failure a single
+    ``{"error": ...}`` line is emitted instead. Each yielded string ends
+    with a newline.
+    """
+    t0 = time.perf_counter()
+    try:
+        chunks = _retrieve(req)
+        yield json.dumps({"chunks": chunks}, ensure_ascii=False) + "\n"
+        first_token_at = None
+        for fragment in _generate_answer_stream(req, chunks):
+            if first_token_at is None:
+                first_token_at = time.perf_counter()
+            yield json.dumps(
+                {"answer": fragment}, ensure_ascii=False
+            ) + "\n"
+        logger.info(
+            "query_stream_completed",
+            extra={
+                "log_top_k": req.top_k,
+                "log_chunks": len(chunks),
+                "log_first_token_ms": (
+                    round((first_token_at - t0) * 1000)
+                    if first_token_at is not None
+                    else None
+                ),
+                "log_duration_ms": round((time.perf_counter() - t0) * 1000),
+            },
+        )
+    except Exception as exc:
+        logger.exception(
+            "query_stream_failed",
+            extra={
+                "log_top_k": req.top_k,
+                "log_duration_ms": round((time.perf_counter() - t0) * 1000),
+            },
+        )
+        yield json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n"
