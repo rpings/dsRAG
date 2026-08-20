@@ -1,6 +1,6 @@
 import os
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Any, Optional
 from dsrag.database.vector.types import Vector
 from dsrag.utils.imports import openai, cohere, voyageai, ollama
 
@@ -50,7 +50,7 @@ class Embedding(ABC):
 
 
 class OpenAIEmbedding(Embedding):
-    def __init__(self, model: str = "text-embedding-3-small", dimension: int = 768):
+    def __init__(self, model: str = "text-embedding-3-small", dimension: Optional[int] = None):
         """
         Only v3 models are supported.
         """
@@ -63,9 +63,13 @@ class OpenAIEmbedding(Embedding):
             self.client = openai.OpenAI(api_key=os.environ["OPENAI_API_KEY"])
 
     def get_embeddings(self, text: list[str], input_type: Optional[str] = None) -> list[Vector]:
-        response = self.client.embeddings.create(
-            input=text, model=self.model, dimensions=self.dimension
-        )
+        request: dict[str, Any] = {"input": text, "model": self.model}
+        # Some embedding providers (e.g. ModelVerse bge-large-zh) reject the
+        # `dimensions` parameter entirely, so omit it when no dimension is
+        # configured instead of defaulting to 768.
+        if self.dimension is not None:
+            request["dimensions"] = self.dimension
+        response = self.client.embeddings.create(**request)
         embeddings = [embedding_item.embedding for embedding_item in response.data]
         return embeddings[0] if isinstance(text, str) else embeddings
 
