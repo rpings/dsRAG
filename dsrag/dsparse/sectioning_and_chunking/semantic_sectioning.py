@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import time
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +19,67 @@ class DocumentSection(BaseModel):
 class StructuredDocument(BaseModel):
     """obtains meaningful sections, each centered around a single concept/topic"""
     sections: List[DocumentSection] = Field(description="an ordered list of sections of the document")
+
+
+def _is_tool_choice_rejection(exc: Exception) -> bool:
+    """Return True if the error is the platform rejecting tool_choice.
+
+    ModelVerse serving thinking-mode models returns a 400 like
+    "tool_choice parameter does not support being set to required or
+    object in thinking mode" for instructor's structured-output call
+    (which sends ``tool_choice="required"`` by default). The rejection is
+    deterministic, so the caller falls back to a plain chat call instead
+    of retrying.
+    """
+    message = str(exc).lower()
+    return "tool_choice" in message and "thinking mode" in message
+
+
+def _parse_structured_document(raw: str) -> StructuredDocument:
+    """Parse a plain-chat LLM response into a ``StructuredDocument``.
+
+    Accepts bare JSON or JSON wrapped in a markdown code fence. Finds the
+    first balanced JSON object in the text (so surrounding prose is
+    tolerated) and validates it against the pydantic model.
+
+    Args:
+        raw: The raw text content of the LLM response.
+
+    Returns:
+        A parsed and validated StructuredDocument.
+
+    Raises:
+        ValueError: If no valid JSON object can be extracted.
+    """
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+    start = text.find("{")
+    if start == -1:
+        raise ValueError("No JSON object found in LLM response")
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return StructuredDocument.model_validate_json(text[start : i + 1])
+    raise ValueError("Unbalanced JSON object in LLM response")
 
 # --- Prompts (from original) ---
 SYSTEM_PROMPT = """
@@ -116,22 +179,73 @@ def get_structured_document_for_window(
             client = instructor.from_openai(OpenAI(api_key=os.environ["OPENAI_API_KEY"], base_url=base_url))
         else:
             client = instructor.from_openai(OpenAI(api_key=os.environ["OPENAI_API_KEY"]))
-        return client.chat.completions.create(
-            model=model,
-            response_model=StructuredDocument,
-            max_tokens=4000,
-            temperature=0.0,
-            messages=[
-                {
-                    "role": "system",
-                    "content": formatted_system_prompt,
+        try:
+            return client.chat.completions.create(
+                model=model,
+                response_model=StructuredDocument,
+                max_tokens=4000,
+                temperature=0.0,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": formatted_system_prompt,
+                    },
+                    {
+                        "role": "user",
+                        "content": window_text_with_lines,
+                    },
+                ],
+            )
+        except Exception as e:
+            # ModelVerse thinking-mode models reject instructor's
+            # tool_choice="required" with a deterministic 400. Retrying the
+            # same call is wasted time, so fall back to a plain chat call
+            # and parse the JSON response instead.
+            if not _is_tool_choice_rejection(e):
+                raise
+            logger.warning(
+                "Structured sectioning call rejected (tool_choice in "
+                "thinking mode); falling back to plain chat with JSON parse",
+                extra={
+                    "log_window_start": first_line_number_in_window_prompt,
+                    "log_model": model,
+                    "log_error": str(e),
                 },
-                {
-                    "role": "user",
-                    "content": window_text_with_lines,
-                },
-            ],
-        )
+            )
+            plain_client = (
+                OpenAI(api_key=os.environ["OPENAI_API_KEY"], base_url=base_url)
+                if base_url is not None
+                else OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+            )
+            response = plain_client.chat.completions.create(
+                model=model,
+                max_tokens=4000,
+                temperature=0.0,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            formatted_system_prompt
+                            + "\n\nRespond with a single JSON object only, "
+                            + "matching this schema: "
+                            + json.dumps(
+                                StructuredDocument.model_json_schema(),
+                                ensure_ascii=False,
+                            )
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": window_text_with_lines,
+                    },
+                ],
+            )
+            content = response.choices[0].message.content
+            if not content:
+                raise ValueError(
+                    "Empty response from plain chat fallback for sectioning"
+                )
+            return _parse_structured_document(content)
     elif llm_provider == "gemini":
         import google.generativeai as genai
         genai.configure(api_key=os.environ["GEMINI_API_KEY"])
