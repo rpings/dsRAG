@@ -91,7 +91,14 @@ class KnowledgeBase:
             # load the KB if it exists; otherwise, initialize it and save it to disk
             if self.metadata_storage.kb_exists(self.kb_id) and exists_ok:
                 self._load(
-                    auto_context_model, reranker, file_system, chunk_db, vector_db, vlm_client
+                    auto_context_model,
+                    reranker,
+                    file_system,
+                    chunk_db,
+                    vector_db,
+                    vlm_client,
+                    embedding_model=embedding_model,
+                    language=language,
                 )
                 self._save()
             elif self.metadata_storage.kb_exists(self.kb_id) and not exists_ok:
@@ -184,7 +191,7 @@ class KnowledgeBase:
 
         self.metadata_storage.save(full_data, self.kb_id)
 
-    def _load(self, auto_context_model=None, reranker=None, file_system=None, chunk_db=None, vector_db=None, vlm_client: Optional[VLM] = None):
+    def _load(self, auto_context_model=None, reranker=None, file_system=None, chunk_db=None, vector_db=None, vlm_client: Optional[VLM] = None, embedding_model=None, language=None):
         """Load a knowledge base configuration from disk.
 
         Internal method to deserialize components and metadata.
@@ -196,6 +203,11 @@ class KnowledgeBase:
             chunk_db (Optional[ChunkDB], optional): Override stored chunk database.
             vector_db (Optional[VectorDB], optional): Override stored vector database.
             vlm_client (Optional[VLM], optional): Override stored VLM client.
+            embedding_model (Optional[Embedding], optional): Session embedding model.
+                Cannot override the persisted model (existing vectors live in its
+                space); a mismatch is logged as a warning instead.
+            language (Optional[str], optional): Session language; applied to the
+                loaded metadata since it only affects new index-time behavior.
         Note:
             Only auto_context_model and reranker can safely override stored components.
             Other component overrides may break functionality if not compatible.
@@ -204,11 +216,13 @@ class KnowledgeBase:
         self.kb_metadata = {
             key: value for key, value in data.items() if key != "components"
         }
+        if language is not None:
+            self.kb_metadata["language"] = language
         components = data.get("components", {})
         # Deserialize components
         self.embedding_model = Embedding.from_dict(
             components.get("embedding_model", {}))
-        
+
         self.reranker = (
             reranker
             if reranker
@@ -221,6 +235,20 @@ class KnowledgeBase:
         )
         # Log warnings for overridden components
         base_extra = {"kb_id": self.kb_id}
+        # The persisted embedding model always wins on reload: existing
+        # chunks were embedded in its vector space and re-embedding them is
+        # out of scope for a load. Surface a session mismatch loudly
+        # instead of silently ignoring the session config.
+        if (
+            embedding_model is not None
+            and embedding_model.to_dict() != self.embedding_model.to_dict()
+        ):
+            logging.warning(
+                f"Embedding model override ignored on KB reload: session "
+                f"model {embedding_model.to_dict()} differs from persisted "
+                f"{self.embedding_model.to_dict()}.",
+                extra=base_extra,
+            )
         if vector_db is not None:
             logging.warning(f"Overriding stored vector_db for KB '{self.kb_id}' during load.", extra=base_extra)
         self.vector_db = (

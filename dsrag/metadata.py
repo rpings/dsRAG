@@ -45,8 +45,9 @@ class LocalMetadataStorage(MetadataStorage):
     def save(self, full_data: dict, kb_id: str):
         metadata_path = self.get_metadata_path(kb_id)
         metadata_dir = os.path.join(self.storage_directory, "metadata")
-        if not os.path.exists(metadata_dir):
-            os.makedirs(metadata_dir)
+        # exist_ok: concurrent saves (e.g. KB builds from parallel requests)
+        # race the exists check and crash the loser with FileExistsError.
+        os.makedirs(metadata_dir, exist_ok=True)
 
         with open(metadata_path, "w") as f:
             json.dump(full_data, f, indent=4)

@@ -103,6 +103,41 @@ Using CCH and RSE together leads to a dramatic improvement in performance, from 
 
 Note: we did not use semantic sectioning for any of the configurations tested here. We'll evaluate that one separately once we finish some of the improvements we're working on for it. We also did not use AutoQuery, as the KITE questions are all suitable for direct use as search queries.
 
+# HTTP API
+
+`python -m dsrag` serves the REST API on `0.0.0.0:8000` (override with
+`DSRAG_HOST` / `DSRAG_PORT`):
+
+- `POST /documents` — index a document asynchronously (`doc_id`,
+  `file_path` or `text`, optional `document_title` / `chunk_size`);
+  poll `GET /documents/{doc_id}` until `completed` / `failed`.
+- `POST /query` — retrieve chunks and generate an answer (`query`,
+  `top_k`, `rse_params`).
+- `GET /documents`, `GET /documents/{doc_id}`, `DELETE /documents/{doc_id}`,
+  `GET /health`, `GET /info`.
+
+All configuration is read from environment variables at process start.
+Model names are bare (no provider prefix):
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `DSRAG_OPENAI_BASE_URL` | OpenAI default | Base URL for LLM/embedding/rerank clients |
+| `DSRAG_ANSWER_MODEL` / `DSRAG_ANSWER_MAX_TOKENS` / `DSRAG_ANSWER_TEMPERATURE` | `gpt-4o-mini` / 2000 / 0.0 | Answer generation |
+| `DSRAG_AUTO_CONTEXT_MODEL` / `DSRAG_AUTO_CONTEXT_TEMPERATURE` / `DSRAG_AUTO_CONTEXT_MAX_TOKENS` | `gpt-4o-mini` / 0.2 / 1000 | Index-time AutoContext (document title + summary) |
+| `DSRAG_EMBEDDING_MODEL` / `DSRAG_EMBEDDING_DIMENSIONS` | `text-embedding-3-large` / unset | Embeddings |
+| `DSRAG_RERANKER` / `DSRAG_RERANK_MODEL` | `openai` / `bge-reranker-v2-m3` | Reranker (`openai` \| `cohere` \| `voyage` \| `none`) |
+| `DSRAG_LLM_MAX_CONCURRENCY` | 8 | Concurrency of index-time LLM calls (semantic sectioning windows) — default tuned for a 4C8G sandbox |
+| `DSRAG_KB_ID` / `DSRAG_KB_TITLE` / `DSRAG_KB_DESCRIPTION` / `DSRAG_KB_LANGUAGE` / `DSRAG_DATA_DIR` | `default` / … / `en` / `~/dsRAG` | KnowledgeBase identity and storage |
+
+The KnowledgeBase is built once per process and cached — indexing installs
+the fresh instance, queries and document lookups reuse it instead of
+re-parsing the chunk/vector stores per request. The cache pins the
+on-disk state as of its first build: changes to the data directory or to
+model env vars take effect after a container restart. Every log line in
+the container (dsrag.* and uvicorn, including access logs) is one JSON
+object with a UTC ISO8601 `ts`, `level`, `event`, and contextual
+key-value fields.
+
 # Tutorial
 
 #### Installation
