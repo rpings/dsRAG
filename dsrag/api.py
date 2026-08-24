@@ -74,6 +74,12 @@ def _configure_logging() -> None:
     log_config with the same formatter.
     """
     package_logger = logging.getLogger("dsrag")
+    # dsrag/__init__.py installs a NullHandler on this logger to silence
+    # "No handler found" warnings for library use; it must not block the
+    # server's own handler here.
+    package_logger.handlers[:] = [
+        h for h in package_logger.handlers if not isinstance(h, logging.NullHandler)
+    ]
     if package_logger.handlers:
         return
     handler = logging.StreamHandler()
