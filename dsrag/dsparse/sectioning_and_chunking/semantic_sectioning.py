@@ -185,6 +185,10 @@ def get_structured_document_for_window(
                 response_model=StructuredDocument,
                 max_tokens=4000,
                 temperature=0.0,
+                # ModelVerse thinking-mode models reject tool_choice with a
+                # deterministic 400 (code 400001); disable thinking so
+                # instructor's structured-output call works.
+                extra_body={"thinking": {"type": "disabled"}},
                 messages=[
                     {
                         "role": "system",
@@ -221,6 +225,9 @@ def get_structured_document_for_window(
                 model=model,
                 max_tokens=4000,
                 temperature=0.0,
+                # Keep thinking off here too: the fallback parses raw JSON,
+                # and thinking-mode responses are unreliable for that.
+                extra_body={"thinking": {"type": "disabled"}},
                 messages=[
                     {
                         "role": "system",
